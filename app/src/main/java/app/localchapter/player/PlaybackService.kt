@@ -67,6 +67,16 @@ class PlaybackService : MediaSessionService() {
                     .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
                 addListener(object : Player.Listener {
+                    override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                        if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
+                            clearChapterTimer()
+                        }
+                    }
+
+                    override fun onPlaybackStateChanged(playbackState: Int) {
+                        if (playbackState == Player.STATE_ENDED) clearChapterTimer()
+                    }
+
                     override fun onPositionDiscontinuity(
                         oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int
                     ) {
@@ -184,6 +194,13 @@ class PlaybackService : MediaSessionService() {
     private fun timerState() = Bundle().apply {
         putLong("deadline", sleepTimer.deadline)
         putBoolean("canExtend", sleepTimer.canExtend)
+        putBoolean("endOfChapter", player.pauseAtEndOfMediaItems)
+    }
+
+    private fun clearChapterTimer() {
+        if (!player.pauseAtEndOfMediaItems) return
+        player.pauseAtEndOfMediaItems = false
+        session.setSessionExtras(timerState())
     }
 
     private inner class PlaybackCallback : MediaSession.Callback {
@@ -213,6 +230,7 @@ class PlaybackService : MediaSessionService() {
                         if (currentBook?.id == id) {
                             currentBook = null
                             cancelSkips()
+                            clearChapterTimer()
                             sleepTimer.set(0)
                             player.pause()
                             player.stop()
@@ -232,7 +250,16 @@ class PlaybackService : MediaSessionService() {
                 }
                 timerCommand.customAction -> {
                     when {
-                        args.containsKey("minutes") -> sleepTimer.set(args.getInt("minutes").coerceIn(0, 120))
+                        args.containsKey("minutes") -> {
+                            clearChapterTimer()
+                            sleepTimer.set(args.getInt("minutes").coerceIn(0, 120))
+                        }
+                        args.getBoolean("endOfChapter") -> {
+                            if (player.playbackState != Player.STATE_ENDED && player.currentMediaItem != null) {
+                                player.pauseAtEndOfMediaItems = true
+                                sleepTimer.set(0)
+                            }
+                        }
                         args.getBoolean("extend") -> sleepTimer.extend()
                         else -> sleepTimer.refresh()
                     }
@@ -245,7 +272,10 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun open(book: Book, requestedIndex: Int, play: Boolean, requestedPosition: Long) {
-        if (currentBook?.id != book.id) sleepTimer.clearExtension()
+        if (currentBook?.id != book.id) {
+            clearChapterTimer()
+            sleepTimer.clearExtension()
+        }
         if (currentBook != book || requestedIndex >= 0) cancelSkips()
         val keepPlaying = currentBook?.id == book.id && player.playWhenReady
         if (currentBook != book || player.mediaItemCount == 0) {

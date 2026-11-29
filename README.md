@@ -39,7 +39,7 @@ Choose **Chapter** or **Book** above the seek bar to see and scrub through eithe
 
 ### Sleep timer
 
-Pick a duration from 1 to 120 minutes and tap **Start timer**. In library **Settings**, you can turn the 30-second audio fade on or off and enable **Shake to extend**. When enabled, shake near the end of the timer to restart it for the same duration. You can also tap **Extend** in the timer panel for up to 30 seconds after it ends.
+Tap **End of chapter** to pause at the next chapter boundary, or pick a duration from 1 to 120 minutes and tap **Start timer**. For timed countdowns, library **Settings** let you turn the 30-second audio fade on or off and enable **Shake to extend**. When enabled, shake near the end of the timer to restart it for the same duration. You can also tap **Extend** in the timer panel for up to 30 seconds after it ends.
 
 ### Car Mode
 

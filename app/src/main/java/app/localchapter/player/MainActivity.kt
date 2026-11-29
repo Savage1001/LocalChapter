@@ -92,6 +92,7 @@ class MainActivity : Activity() {
     private var carDurationMs = 0L
     private var deadline = 0L
     private var timerCanExtend = false
+    private var timerEndOfChapter = false
     private var carMode = false
     private var shownScreen: Int? = null
     private var carControls: CarControls? = null
@@ -824,6 +825,7 @@ class MainActivity : Activity() {
         val remaining = deadline - SystemClock.elapsedRealtime()
         val timerText = when {
             remaining > 0 -> "Sleep · ${time(remaining)}"
+            timerEndOfChapter -> "Sleep · Chapter end"
             timerCanExtend -> "Sleep timer ended"
             else -> "Sleep timer"
         }
@@ -1014,21 +1016,31 @@ class MainActivity : Activity() {
             button.setOnClickListener { showDuration(preset - 1) }
         }
         val canExtend = timerCanExtend
+        val timerActive = remaining > 0 || timerEndOfChapter
         val off = if (canExtend) panelButton("Extend", "Extend last timer")
-            else panelButton("Turn off", "Turn timer off").apply { isEnabled = remaining > 0 }
-        val start = panelButton(if (remaining > 0) "Reset timer" else "Start timer",
-            if (remaining > 0) "Reset timer" else "Start timer").apply { isSelected = true }
+            else panelButton("Turn off", "Turn timer off").apply { isEnabled = timerActive }
+        val action = if (timerActive) "Reset timer" else "Start timer"
+        val start = panelButton(action, action).apply { isSelected = true }
+        val chapterEnd = panelButton("End of chapter", "End of chapter").apply {
+            isSelected = timerEndOfChapter
+        }
+        panel.addView(panelButtonRow(listOf(chapterEnd)), spaced(top = GAP))
         panel.addView(panelButtonRow(listOf(off, start)), spaced(top = GAP))
         val dialog = showControlPanel(panel)
+        chapterEnd.setOnClickListener {
+            timer(null, endOfChapter = true)
+            dialog.dismiss()
+        }
         off.setOnClickListener { if (canExtend) timer(null, extend = true) else timer(0); dialog.dismiss() }
         start.setOnClickListener { timer(slider.progress + 1); dialog.dismiss() }
     }
 
-    private fun timer(minutes: Int?, extend: Boolean = false) {
+    private fun timer(minutes: Int?, extend: Boolean = false, endOfChapter: Boolean = false) {
         val player = controller ?: return
         val result = player.sendCustomCommand(timerCommand, Bundle().apply {
             if (minutes != null) putInt("minutes", minutes)
             if (extend) putBoolean("extend", true)
+            if (endOfChapter) putBoolean("endOfChapter", true)
         })
         result.addListener({
             if (controller === player) runCatching { result.get() }.onSuccess {
@@ -1040,6 +1052,7 @@ class MainActivity : Activity() {
     private fun updateTimerState(extras: Bundle) {
         deadline = extras.getLong("deadline")
         timerCanExtend = extras.getBoolean("canExtend")
+        timerEndOfChapter = extras.getBoolean("endOfChapter")
         updatePlayer()
     }
 
