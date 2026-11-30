@@ -9,8 +9,8 @@ android {
         applicationId = "app.localchapter.player"
         minSdk = 26
         targetSdk = 35
-        versionCode = 23
-        versionName = "0.0.23"
+        versionCode = 24
+        versionName = "0.0.24"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

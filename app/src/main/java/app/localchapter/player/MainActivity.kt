@@ -21,8 +21,14 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowInsets
+import android.window.BackEvent
+import android.window.OnBackAnimationCallback
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.EditText
@@ -32,6 +38,7 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.annotation.RequiresApi
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat.AccessibilityActionCompat
@@ -76,6 +83,10 @@ class MainActivity : Activity() {
     private lateinit var updates: GitHubUpdates
     private val updatePreferences by lazy { getSharedPreferences("updates", MODE_PRIVATE) }
     private lateinit var root: LinearLayout
+    private var backCallback: OnBackInvokedCallback? = null
+    private var backPreview: LinearLayout? = null
+    private var previewControls: Controls? = null
+    private var durationsBookId: String? = null
     private var updateButton: Button? = null
     private var updateButtonText = "Check for updates"
     private var updateInProgress = false
@@ -185,6 +196,7 @@ class MainActivity : Activity() {
     }
 
     override fun onStop() {
+        clearBackPreview()
         handler.removeCallbacks(tick)
         controller?.removeListener(listener)
         connection?.let { MediaController.releaseFuture(it) }
@@ -194,42 +206,116 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (Build.VERSION.SDK_INT >= 33) unregisterBackCallback()
         chapterDurationReader.shutdownNow()
         super.onDestroy()
     }
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        if (carMode) exitCarMode()
-        else if (book == null) super.onBackPressed()
-        else {
-            book = null
-            render()
+        if (book == null) super.onBackPressed() else navigateBack(animate = true)
+    }
+
+    private fun navigateBack(animate: Boolean) {
+        if (carMode) carMode = false else book = null
+        render(animate)
+    }
+
+    @RequiresApi(33)
+    private fun updateBackCallback(hasParentScreen: Boolean) {
+        if (!hasParentScreen) {
+            unregisterBackCallback()
+        } else if (backCallback == null) {
+            val callback = if (Build.VERSION.SDK_INT >= 34) PredictiveBackCallback()
+                else OnBackInvokedCallback { navigateBack(animate = true) }
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback
+            )
+            backCallback = callback
         }
+    }
+
+    @RequiresApi(33)
+    private fun unregisterBackCallback() {
+        backCallback?.let(onBackInvokedDispatcher::unregisterOnBackInvokedCallback)
+        backCallback = null
+    }
+
+    @RequiresApi(34)
+    private inner class PredictiveBackCallback : OnBackAnimationCallback {
+        override fun onBackStarted(backEvent: BackEvent) {
+            clearBackPreview()
+            if (!ValueAnimator.areAnimatorsEnabled()) return
+            val selected = book ?: return
+            val parent = root.parent as? ViewGroup ?: return
+            val preview = configureScreenRoot(object : LinearLayout(this@MainActivity) {
+                override fun dispatchTouchEvent(event: MotionEvent): Boolean = true
+            }).apply {
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            }
+            if (carMode) renderBook(selected, preview, isPreview = true) else renderLibrary(preview)
+            backPreview = preview
+            parent.addView(preview, 0, ViewGroup.LayoutParams(-1, -1))
+            preview.requestApplyInsets()
+            root.animate().cancel()
+            root.translationY = 0f
+            root.alpha = 1f
+            updatePlayer()
+            onBackProgressed(backEvent)
+        }
+
+        override fun onBackProgressed(backEvent: BackEvent) {
+            val preview = backPreview ?: return
+            val progress = backEvent.progress.coerceIn(0f, 1f)
+            val direction = if (backEvent.swipeEdge == BackEvent.EDGE_LEFT) 1f else -1f
+            root.translationX = direction * root.width * 0.56f * progress
+            val scale = 1f - 0.24f * progress
+            root.scaleX = scale
+            root.scaleY = scale
+            preview.alpha = 0.72f + 0.28f * progress
+        }
+
+        override fun onBackCancelled() {
+            if (backPreview == null) return
+            root.animate().translationX(0f).scaleX(1f).scaleY(1f)
+                .setDuration(200).setInterpolator(motionInterpolator)
+                .withEndAction { clearBackPreview() }.start()
+        }
+
+        override fun onBackInvoked() {
+            if (book != null) navigateBack(animate = backPreview == null)
+        }
+    }
+
+    private fun clearBackPreview() {
+        val preview = backPreview ?: return
+        backPreview = null
+        previewControls = null
+        root.animate().cancel()
+        root.translationX = 0f
+        root.scaleX = 1f
+        root.scaleY = 1f
+        (preview.parent as? ViewGroup)?.removeView(preview)
     }
 
     private fun mainExecutorCompat() = java.util.concurrent.Executor { runnable -> handler.post(runnable) }
 
-    private fun render() {
+    private fun render(animate: Boolean = true) {
+        clearBackPreview()
         chapterDurationTask?.cancel(true)
-        bookTimeline = null
-        chapterDurations = LongArray(0)
+        val selected = book
+        if (durationsBookId != selected?.id) {
+            durationsBookId = selected?.id
+            bookTimeline = null
+            chapterDurations = LongArray(0)
+        }
         loadingTimeline = false
         carDurationMs = 0L
         dragging = false
         controls = null
         carControls = null
         updateButton = null
-        root = column().apply {
-            setBackgroundColor(this@MainActivity.background)
-            setOnApplyWindowInsetsListener { view, insets ->
-                if (Build.VERSION.SDK_INT >= 30) {
-                    val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-                    view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-                }
-                insets
-            }
-        }
+        root = configureScreenRoot(column())
         if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)
         window.statusBarColor = background
         window.navigationBarColor = background
@@ -239,7 +325,6 @@ class MainActivity : Activity() {
             View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR else 0
         setContentView(root)
         root.requestApplyInsets()
-        val selected = book
         if (selected != null && carMode) {
             window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             renderCarMode(selected)
@@ -247,10 +332,11 @@ class MainActivity : Activity() {
             window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             if (selected == null) renderLibrary() else renderBook(selected)
         }
+        if (Build.VERSION.SDK_INT >= 33) updateBackCallback(selected != null)
         val screen = if (selected == null) 0 else if (carMode) 2 else 1
         val previousScreen = shownScreen
         shownScreen = screen
-        if (previousScreen != screen && ValueAnimator.areAnimatorsEnabled()) {
+        if (animate && previousScreen != screen && ValueAnimator.areAnimatorsEnabled()) {
             val direction = if (root.layoutDirection == View.LAYOUT_DIRECTION_RTL) -1 else 1
             root.alpha = 0.65f
             if (previousScreen == null) root.translationY = dp(GAP).toFloat()
@@ -263,9 +349,21 @@ class MainActivity : Activity() {
         if (inForeground && selected == null && !waitingForInstallPermission) checkUpdates()
     }
 
-    private fun renderLibrary() {
+    private fun configureScreenRoot(container: LinearLayout) = container.apply {
+        orientation = LinearLayout.VERTICAL
+        setBackgroundColor(this@MainActivity.background)
+        setOnApplyWindowInsetsListener { view, insets ->
+            if (Build.VERSION.SDK_INT >= 30) {
+                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            }
+            insets
+        }
+    }
+
+    private fun renderLibrary(container: LinearLayout = root) {
         val page = paddedColumn(SCREEN_INSET)
-        root.addView(ScrollView(this).apply { addView(page) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        container.addView(ScrollView(this).apply { addView(page) }, LinearLayout.LayoutParams(-1, 0, 1f))
         page.addView(row().apply {
             addView(label("Local Chapter", 35f, this@MainActivity.foreground, bold = true), weighted())
             addView(transportIcon(R.drawable.ic_settings, "Settings") { showPlaybackSettings() },
@@ -468,12 +566,12 @@ class MainActivity : Activity() {
         }, mainExecutorCompat())
     }
 
-    private fun renderBook(book: Book) {
+    private fun renderBook(book: Book, container: LinearLayout = root, isPreview: Boolean = false) {
         val compact = resources.configuration.screenHeightDp < 650 || resources.configuration.fontScale > 1.25f
         val page = paddedColumn(SCREEN_INSET)
-        if (compact) root.addView(ScrollView(this).apply { isFillViewport = true; addView(page) },
+        if (compact) container.addView(ScrollView(this).apply { isFillViewport = true; addView(page) },
             LinearLayout.LayoutParams(-1, 0, 1f))
-        else root.addView(page, LinearLayout.LayoutParams(-1, 0, 1f))
+        else container.addView(page, LinearLayout.LayoutParams(-1, 0, 1f))
 
         page.addView(row().apply {
             val actionSize = dp(48)
@@ -505,7 +603,7 @@ class MainActivity : Activity() {
             if (warnings.isNotEmpty()) addView(button("Numbering details") { showWarnings(warnings) }
                 .apply { setPaddingRelative(dp(ROW_INSET), 0, dp(ROW_INSET), 0) })
         }, spaced(top = SECTION_GAP, bottom = GAP))
-        val chapters = chapterList(book)
+        val chapters = chapterList(book, isPreview)
         page.addView(chapters, if (compact) LinearLayout.LayoutParams(-1, dp(190))
             else LinearLayout.LayoutParams(-1, 0, 1f))
 
@@ -577,8 +675,13 @@ class MainActivity : Activity() {
             addView(timer, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(GAP) })
         }, spaced(top = GAP))
 
-        controls = Controls(chapter, elapsed, remaining, seek, play, speed, timer, previous, next, rewind, forward,
+        val views = Controls(chapter, elapsed, remaining, seek, play, speed, timer, previous, next, rewind, forward,
             chapters, progressHint)
+        if (isPreview) {
+            previewControls = views
+            return
+        }
+        controls = views
         seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onStartTrackingTouch(bar: SeekBar) { dragging = true }
             override fun onStopTrackingTouch(bar: SeekBar) {
@@ -607,10 +710,8 @@ class MainActivity : Activity() {
     }
 
 
-    private fun chapterList(book: Book): ListView {
-        val durations = LongArray(book.tracks.size)
-        chapterDurations = durations
-        loadingTimeline = true
+    private fun chapterList(book: Book, isPreview: Boolean): ListView {
+        val durations = chapterDurations.copyOf(book.tracks.size)
         val list = ListView(this).apply {
             choiceMode = ListView.CHOICE_MODE_SINGLE
             isNestedScrollingEnabled = true
@@ -638,6 +739,9 @@ class MainActivity : Activity() {
             }
             setOnItemClickListener { _, _, index, _ -> open(book, index, true) }
         }
+        if (isPreview) return list
+        chapterDurations = durations
+        loadingTimeline = true
         val current = active()?.currentMediaItemIndex ?: savedChapterIndex(book)
         chapterDurationTask = chapterDurationReader.submit {
             val durationValues = LongArray(book.tracks.size)
@@ -750,7 +854,8 @@ class MainActivity : Activity() {
         selected.tracks.indexOfFirst { it.uri == bookmark.uri }.coerceAtLeast(0)
 
     private fun chapterDuration(index: Int, player: MediaController?): Long =
-        player?.duration?.takeIf { it > 0 } ?: chapterDurations.getOrElse(index) { 0L }
+        player?.duration?.takeIf { it > 0 } ?: chapterDurations.getOrElse(index) { 0L }.takeIf { it > 0 }
+        ?: carDurationMs
 
     private fun active(): MediaController? {
         val current = controller ?: return null
@@ -787,7 +892,7 @@ class MainActivity : Activity() {
             if (it.elapsed.text != elapsed) it.elapsed.text = elapsed
             if (it.remaining.text != remaining) it.remaining.text = remaining
         }
-        val views = controls ?: return
+        val views = controls ?: previewControls ?: return
         if (!dragging || !playbackSettings.wholeBookProgress) updateAnimatedText(views.chapter, title)
         if (views.chapters.checkedItemPosition != index) {
             views.chapters.setItemChecked(index, true)
