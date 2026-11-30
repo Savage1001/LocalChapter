@@ -63,6 +63,7 @@ class MainActivity : Activity() {
         const val ROW_INSET = 16
         const val GAP = 8
         const val SECTION_GAP = 16
+        const val BACK_COMMIT_DURATION_MS = 160L
     }
 
     private val background by lazy { getColor(R.color.player_background) }
@@ -85,6 +86,7 @@ class MainActivity : Activity() {
     private lateinit var root: LinearLayout
     private var backCallback: OnBackInvokedCallback? = null
     private var backPreview: LinearLayout? = null
+    private var backCommitInProgress = false
     private var previewControls: Controls? = null
     private var durationsBookId: String? = null
     private var updateButton: Button? = null
@@ -170,8 +172,12 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         inForeground = false
+        finishBackCommit()
         super.onPause()
     }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean =
+        backCommitInProgress || super.dispatchTouchEvent(event)
 
     override fun onStart() {
         super.onStart()
@@ -243,7 +249,10 @@ class MainActivity : Activity() {
 
     @RequiresApi(34)
     private inner class PredictiveBackCallback : OnBackAnimationCallback {
+        private var swipeDirection = 1f
+
         override fun onBackStarted(backEvent: BackEvent) {
+            if (backCommitInProgress) return
             clearBackPreview()
             if (!ValueAnimator.areAnimatorsEnabled()) return
             val selected = book ?: return
@@ -265,10 +274,11 @@ class MainActivity : Activity() {
         }
 
         override fun onBackProgressed(backEvent: BackEvent) {
+            if (backCommitInProgress) return
             val preview = backPreview ?: return
             val progress = backEvent.progress.coerceIn(0f, 1f)
-            val direction = if (backEvent.swipeEdge == BackEvent.EDGE_LEFT) 1f else -1f
-            root.translationX = direction * root.width * 0.56f * progress
+            swipeDirection = if (backEvent.swipeEdge == BackEvent.EDGE_LEFT) 1f else -1f
+            root.translationX = swipeDirection * root.width * 0.56f * progress
             val scale = 1f - 0.24f * progress
             root.scaleX = scale
             root.scaleY = scale
@@ -276,22 +286,41 @@ class MainActivity : Activity() {
         }
 
         override fun onBackCancelled() {
-            if (backPreview == null) return
+            if (backCommitInProgress || backPreview == null) return
             root.animate().translationX(0f).scaleX(1f).scaleY(1f)
                 .setDuration(200).setInterpolator(motionInterpolator)
                 .withEndAction { clearBackPreview() }.start()
         }
 
         override fun onBackInvoked() {
-            if (book != null) navigateBack(animate = backPreview == null)
+            if (backCommitInProgress || book == null) return
+            val preview = backPreview
+            if (preview == null) {
+                navigateBack(animate = true)
+                return
+            }
+            backCommitInProgress = true
+            root.animate().cancel()
+            preview.animate().alpha(1f)
+                .setDuration(BACK_COMMIT_DURATION_MS).setInterpolator(motionInterpolator).start()
+            root.animate().translationX(swipeDirection * root.width).alpha(0f)
+                .setDuration(BACK_COMMIT_DURATION_MS).setInterpolator(motionInterpolator)
+                .withEndAction { finishBackCommit() }.start()
         }
+    }
+
+    private fun finishBackCommit() {
+        if (backCommitInProgress) navigateBack(animate = false)
     }
 
     private fun clearBackPreview() {
         val preview = backPreview ?: return
         backPreview = null
+        backCommitInProgress = false
         previewControls = null
+        preview.animate().cancel()
         root.animate().cancel()
+        root.alpha = 1f
         root.translationX = 0f
         root.scaleX = 1f
         root.scaleY = 1f
